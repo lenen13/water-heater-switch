@@ -30,7 +30,7 @@
 - 手机临时用：`cloudflared tunnel --url http://localhost:8000` 拿一个临时 https 地址
 - 安卓只想连局域网：`edge://flags/#unsafely-treat-insecure-origin-as-secure` 把 `http://192.168.x.x:8000` 加白
 - **不要用微信/QQ 打开 HTML 文件**：那是 `content://` 本地引用，不是网页，Chromium 系浏览器会白屏，蓝牙也不可能可用
-- iPhone：用 Bluefy 浏览器（Safari 不支持 Web Bluetooth）
+- iPhone：用 **Bluefy** 浏览器（Safari 不支持 Web Bluetooth）。Bluefy 的设备列表在 iOS 上有时只显示一串 UUID（系统还没拿到广播名），随便选一个：页面会按 GATT 服务自动识别是不是水控器，不是就提示换一个；是水控器但读不到名字时，页面会弹输入框，填水控器屏幕上的数字（例如 `41177`）或完整名字 `Water41177` 即可，会记住。
 
 ## 发布到 GitHub Pages（手机正式用）
 
