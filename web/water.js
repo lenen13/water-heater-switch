@@ -435,9 +435,9 @@
     await startWaterSession(t, name);
   }
 
-  async function webWater(device, name) {
-    const server = await device.gatt.connect();
-    const svc = await server.getPrimaryService(WATER_SERVICE);
+  async function webWater(device, name, server, svc) {
+    server = server || await device.gatt.connect();
+    svc = svc || await server.getPrimaryService(WATER_SERVICE);
     const charCmd = await svc.getCharacteristic(WATER_TXD);
     const charEvt = await svc.getCharacteristic(WATER_RXD);
     await charEvt.startNotifications();
@@ -450,6 +450,98 @@
   }
 
   const isWaterName = n => /^water/i.test(n || '');
+
+  // ---------------------------------------------------------------- iOS / Bluefy 名字兼容
+  // iOS 的蓝牙选择框有时只显示一串 UUID（CoreBluetooth 还没拿到设备名），而原厂
+  // 水控器的密钥要用名字后 4 位（Water41177 → 1177）算出来，所以连上后要把名字找回来。
+  const UUID_LIKE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  // 页内弹层：Bluefy / WKWebView 里 window.prompt / confirm 可能被宿主吞掉，自己画。
+  function uiDialog(title, bodyHtml, buttons) {
+    return new Promise(resolve => {
+      const box = document.createElement('div');
+      box.className = 'sheet';
+      box.style.zIndex = '130';
+      box.innerHTML = '<div class="sheetBox">'
+        + '<div class="sheetHead"><b>' + title + '</b></div>'
+        + '<div style="padding:16px;font-size:14px;line-height:1.7">' + bodyHtml + '</div>'
+        + '<div class="sheetFoot"></div></div>';
+      const foot = box.querySelector('.sheetFoot');
+      for (const b of buttons) {
+        const el = document.createElement('button');
+        el.className = 'btn' + (b.primary ? ' primary' : '');
+        el.textContent = b.label;
+        el.onclick = () => { box.remove(); resolve(b.value); };
+        foot.appendChild(el);
+      }
+      box.addEventListener('click', e => { if (e.target === box) { box.remove(); resolve(null); } });
+      document.body.appendChild(box);
+    });
+  }
+  function uiPromptWaterName(def) {
+    return new Promise(resolve => {
+      const box = document.createElement('div');
+      box.className = 'sheet';
+      box.style.zIndex = '130';
+      box.innerHTML = '<div class="sheetBox">'
+        + '<div class="sheetHead"><b>请输入水控器名字</b><span>iOS 蓝牙列表只显示 UUID</span></div>'
+        + '<div style="padding:14px 16px 0;font-size:13px;line-height:1.7;opacity:.85">'
+        + '这台设备的蓝牙名读不到。请填水控器屏幕显示的数字（例如 41177），或完整名字 Water41177。填一次后会记住。'
+        + '</div>'
+        + '<div style="padding:14px 16px">'
+        + '<input id="uiWaterNameInput" type="text" inputmode="numeric" autocomplete="off" placeholder="41177 或 Water41177" '
+        + 'style="width:100%;box-sizing:border-box;border:1px solid var(--line,#334);background:var(--bg,#0d1420);color:var(--fg,#e8eefc);border-radius:10px;padding:12px 14px;font-size:16px"></div>'
+        + '<div class="sheetFoot">'
+        + '<button class="btn" id="uiWaterNameCancel">取消</button>'
+        + '<button class="btn primary" id="uiWaterNameOk">连接</button>'
+        + '</div></div>';
+      const input = box.querySelector('#uiWaterNameInput');
+      input.value = def || '';
+      const done = v => { box.remove(); resolve(v); };
+      box.querySelector('#uiWaterNameOk').onclick = () => done(input.value);
+      box.querySelector('#uiWaterNameCancel').onclick = () => done(null);
+      input.addEventListener('keydown', e => { if (e.key === 'Enter') done(input.value); });
+      box.addEventListener('click', e => { if (e.target === box) done(null); });
+      document.body.appendChild(box);
+      setTimeout(() => { try { input.focus(); } catch (e) {} }, 30);
+    });
+  }
+  function cleanName(n) {
+    const s = String(n || '').trim();
+    return (!s || UUID_LIKE.test(s)) ? '' : s;
+  }
+  async function readGapName(server) {
+    try {
+      const gap = await server.getPrimaryService('generic_access');
+      const ch = await gap.getCharacteristic('gap.device_name');
+      const v = await ch.readValue();
+      return cleanName(new TextDecoder().decode(v));
+    } catch (e) { return ''; }
+  }
+  async function askWaterName() {
+    let def = '';
+    try { def = localStorage.getItem('water.lastName') || ''; } catch (e) {}
+    for (let i = 0; i < 3; i++) {
+      const v = await uiPromptWaterName(def);
+      if (v == null) return '';
+      let s = String(v).trim();
+      if (/^\d{3,6}$/.test(s)) s = 'Water' + s;
+      if (/^water/i.test(s)) {
+        try { localStorage.setItem('water.lastName', s); } catch (e) {}
+        return s;
+      }
+      toast('名字要以 Water 开头，例如 Water41177');
+      def = s;
+    }
+    return '';
+  }
+  async function resolveWaterName(device, server) {
+    let name = cleanName(device.name);
+    for (let i = 0; !name && i < 6; i++) { await sleep(120); name = cleanName(device.name); }
+    if (!name) name = await readGapName(server);
+    if (!name) name = await askWaterName();
+    return name;
+  }
 
   // ---------------------------------------------------------------- 设备列表
   const seen = new Map();
@@ -604,30 +696,86 @@
     }
   }
 
-  async function connectWeb() {
+  // Bluefy(iOS) 的设备选择框有时只显示 UUID 串。先按「有名字的设备」筛一遍 —— 通常能
+  // 直接看到 Water41177 / WSP-xxxx；筛不出来再退到「全部设备」。
+  async function pickWebDevice() {
+    const opts = { acceptAllDevices: true, optionalServices: ['generic_access', UUID_SERVICE, WATER_SERVICE] };
+    if (!/Bluefy/i.test(navigator.userAgent || '')) return navigator.bluetooth.requestDevice(opts);
+    const alnum = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
     try {
-      const device = await navigator.bluetooth.requestDevice({
-        acceptAllDevices: true,
-        optionalServices: [UUID_SERVICE, WATER_SERVICE]
+      return await navigator.bluetooth.requestDevice({
+        filters: Array.from(alnum, c => ({ namePrefix: c })),
+        optionalServices: ['generic_access', UUID_SERVICE, WATER_SERVICE]
       });
-      const name = device.name || '';
-      APP.link = device;
-      APP.name = name;
-      device.addEventListener('gattserverdisconnected', () => {
-        if (waterSession) waterSession.state = 'ERROR';
-        APP.session = null;
-        setConnected(false, '已断开', 'err');
-      });
-      setConnected(false, '连接中…', 'warn');
-      if (isWaterName(name)) {
-        await webWater(device, name);
+    } catch (e) {
+      const msg = String(e && e.message || e);
+      const ename = (e && e.name) || '';
+      if (ename === 'TypeError') { /* Bluefy 不支持过滤器：直接走全部设备 */ }
+      else if (/cancel/i.test(msg) || ename === 'NotFoundError') {
+        const useAll = await uiDialog('没找到设备？',
+          '点「全部设备」列出附近所有蓝牙设备（iOS 上可能显示成一串 UUID；页面会自动识别是不是水控器，不是就换一个再试）。',
+          [{ label: '取消', value: false }, { label: '全部设备', value: true, primary: true }]);
+        if (!useAll) return null;
       } else {
-        const server = await device.gatt.connect();
-        const svc = await server.getPrimaryService(UUID_SERVICE);
-        const charCmd = await svc.getCharacteristic(UUID_CMD);
-        const charEvt = await svc.getCharacteristic(UUID_EVT);
+        throw e;
+      }
+    }
+    return navigator.bluetooth.requestDevice(opts);
+  }
+
+  async function connectWeb() {
+    let device;
+    try {
+      device = await pickWebDevice();
+    } catch (e) {
+      const msg = String(e && e.message || e);
+      if (!/cancel/i.test(msg)) { log('选择设备失败：' + msg); toast('选择设备失败：' + msg); }
+      return;
+    }
+    if (!device) return;
+    APP.link = device;
+    APP.name = cleanName(device.name);
+    device.addEventListener('gattserverdisconnected', () => {
+      if (APP.link !== device) return;
+      if (waterSession) waterSession.state = 'ERROR';
+      APP.link = null;
+      APP.session = null;
+      setConnected(false, '已断开', 'err');
+    });
+    setConnected(false, '连接中…', 'warn');
+    try {
+      const server = await device.gatt.connect();
+      // 按 GATT 服务判断设备类型（iOS 上名字可能只是一串 UUID，不能靠名字分流）
+      let waterSvc = null;
+      let wspSvc = null;
+      try { waterSvc = await server.getPrimaryService(WATER_SERVICE); } catch (e) {}
+      if (!waterSvc) { try { wspSvc = await server.getPrimaryService(UUID_SERVICE); } catch (e) {} }
+      if (!waterSvc && !wspSvc) {
+        log('⚠ 这个设备不是水控器 / WSP 开关（没有对应蓝牙服务），请再点「连接设备」换一个');
+        toast('不是水控器，换一个设备试试');
+        try { device.gatt.disconnect(); } catch (e) {}
+        APP.link = null;
+        setConnected(false, '未连接', 'err');
+        return;
+      }
+      if (waterSvc) {
+        let name = cleanName(device.name);
+        if (!name) name = await resolveWaterName(device, server);
+        if (!name) {
+          log('没拿到设备名（密钥算不出来），已断开');
+          toast('没拿到设备名，无法连接');
+          try { device.gatt.disconnect(); } catch (e) {}
+          APP.link = null;
+          setConnected(false, '未连接', 'err');
+          return;
+        }
+        APP.name = name;
+        await webWater(device, name, server, waterSvc);
+      } else {
+        const charCmd = await wspSvc.getCharacteristic(UUID_CMD);
+        const charEvt = await wspSvc.getCharacteristic(UUID_EVT);
         await charEvt.startNotifications();
-        const t = new BleTransport(charCmd, charEvt);
+        const t = new WebTransport(charCmd, charEvt, UUID_EVT);
         charEvt.addEventListener('characteristicvaluechanged', ev => {
           const v = ev.target.value;
           if (t.onNotify) t.onNotify(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
@@ -638,6 +786,7 @@
         await setupSession(t, 'ble');
         setConnected(true, '已连接', 'ok');
       }
+      try { if (APP.name) localStorage.setItem('water.lastName', APP.name); } catch (e) {}
     } catch (e) {
       const msg = String(e && e.message || e);
       log('连接失败：' + msg);
@@ -700,7 +849,9 @@
     setBanner('✅ <b>' + mode + '</b>就绪（构建 ' + (typeof BUILD === 'string' ? BUILD : '?') + '）：点「连接设备」会列出附近<b>所有</b>蓝牙设备。<br>'
       + '· <b>Water</b> 开头的原厂水控器 → 直接开关水；'
       + '· <b>WSP-</b> 开头的自制开关 → 自动配对后控制热水器电源。<br>'
-      + '扫不到就点列表里的「系统列表」按钮兜底。', 'ok');
+      + (NATIVE_BLE ? '扫不到就点列表里的「系统列表」按钮兜底。'
+        : 'iPhone/Bluefy：列表若只显示 UUID 串，选一个连接即可，页面会自动识别是不是水控器；不是就换一个再试。')
+      , 'ok');
   }
 
   window.__WATER__ = {
